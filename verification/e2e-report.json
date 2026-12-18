@@ -1,0 +1,123 @@
+{
+  "baseUrl": "http://127.0.0.1:3100",
+  "viewports": {
+    "desktop_1440x900": {
+      "width": 1440,
+      "height": 900,
+      "overflowPx": 0,
+      "status": "PASS"
+    },
+    "laptop_1280x720": {
+      "width": 1280,
+      "height": 720,
+      "overflowPx": 0,
+      "status": "PASS"
+    },
+    "tablet_768x1024": {
+      "width": 768,
+      "height": 1024,
+      "overflowPx": 0,
+      "status": "PASS"
+    },
+    "mobile_390x844": {
+      "width": 390,
+      "height": 844,
+      "overflowPx": 0,
+      "status": "PASS"
+    },
+    "mobile_320x568": {
+      "width": 320,
+      "height": 568,
+      "overflowPx": 0,
+      "status": "PASS"
+    }
+  },
+  "products": {
+    "iphone-18-pro": {
+      "http": 200,
+      "images": 6,
+      "hasRevealVideo": true
+    },
+    "iphone-18-pro-max": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "iphone-17": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "macbook-pro-14-m5": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "macbook-air-13-m5": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "ipad-pro-13-m5": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "ipad-air-11-m4": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "apple-watch-series-12": {
+      "http": 200,
+      "images": 5,
+      "hasRevealVideo": true
+    },
+    "apple-watch-ultra-4": {
+      "http": 200,
+      "images": 4,
+      "hasRevealVideo": true
+    },
+    "airpods-pro-3": {
+      "http": 200,
+      "images": 4,
+      "hasRevealVideo": true
+    },
+    "airpods-5": {
+      "http": 200,
+      "images": 4,
+      "hasRevealVideo": true
+    },
+    "magsafe-charger-25w": {
+      "http": 200,
+      "images": 4,
+      "hasRevealVideo": true
+    },
+    "iphone-18-pro-techwoven-case": {
+      "http": 200,
+      "images": 4,
+      "hasRevealVideo": true
+    },
+    "apple-pencil-pro": {
+      "http": 200,
+      "images": 3,
+      "hasRevealVideo": true
+    }
+  },
+  "flows": {
+    "hero_scroll_and_manual_pause": "PASS",
+    "mac_linked_config_explanation": "PASS",
+    "out_of_stock_guard": "PASS",
+    "mixed_purchase_finale_replay_reload": "PASS",
+    "mobile_accessory_reduced_motion": "PASS"
+  },
+  "consoleErrors": [],
+  "performance": {
+    "desktop_1586x992": {
+      "domContentLoadedMs": 422,
+      "loadEventMs": 458,
+      "horizontalOverflowPx": 0,
+      "wallLoadMs": 478
+    }
+  }
+}

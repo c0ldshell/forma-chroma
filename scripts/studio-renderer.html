@@ -1,0 +1,2346 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <title>forma CHROMA 3D Studio Renderer</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        overflow: hidden;
+        background: transparent;
+      }
+      canvas {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <script type="module">
+      import * as THREE from "/node_modules/three/build/three.module.js";
+
+      // ---------- Material & Texture Generators ----------
+
+      function createAnodizedBumpTexture(isWoven = false) {
+        const size = 256;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        const img = ctx.createImageData(size, size);
+        for (let y = 0; y < size; y++) {
+          for (let x = 0; x < size; x++) {
+            const idx = (y * size + x) * 4;
+            let v = 128;
+            if (isWoven) {
+              const gx = Math.sin((x / size) * Math.PI * 64);
+              const gy = Math.sin((y / size) * Math.PI * 64);
+              const diag = Math.sin(((x + y) / size) * Math.PI * 48);
+              v = 128 + Math.round((gx * gy * 34 + diag * 16));
+            } else {
+              // Ultra-fine bead-blasted anodized aluminum micro-grain
+              const n =
+                Math.sin(x * 12.9898 + y * 78.233) * 43758.5453;
+              const frac = n - Math.floor(n);
+              v = 120 + Math.round(frac * 16);
+            }
+            img.data[idx] = v;
+            img.data[idx + 1] = v;
+            img.data[idx + 2] = v;
+            img.data[idx + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.wrapS = THREE.RepeatWrapping;
+        tex.wrapT = THREE.RepeatWrapping;
+        tex.repeat.set(isWoven ? 6 : 4, isWoven ? 10 : 6);
+        return tex;
+      }
+
+      const ANODIZED_BUMP = createAnodizedBumpTexture(false);
+      const WOVEN_BUMP = createAnodizedBumpTexture(true);
+
+      // Authentic Apple silhouette shape (normalized coordinates, centered)
+      // Carefully balanced proportions: symmetric twin lobes, right bite, angled leaf above cleft
+      function createAppleMarkCanvas(markColorHex, bgOpacity = 0) {
+        const size = 512;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        ctx.clearRect(0, 0, size, size);
+
+        ctx.save();
+        ctx.translate(size / 2, size / 2 + 12);
+        const s = 1.65;
+        ctx.scale(s, s);
+        ctx.fillStyle = markColorHex;
+
+        // Body
+        ctx.beginPath();
+        ctx.moveTo(0, -48);
+        // Right upper lobe
+        ctx.bezierCurveTo(22, -62, 54, -56, 66, -34);
+        // Right bite (concave arc)
+        ctx.bezierCurveTo(44, -22, 42, 16, 68, 28);
+        // Right lower curve to bottom right lobe
+        ctx.bezierCurveTo(60, 56, 42, 82, 22, 82);
+        // Bottom cleft
+        ctx.bezierCurveTo(10, 82, 6, 75, 0, 75);
+        ctx.bezierCurveTo(-6, 75, -10, 82, -22, 82);
+        // Left lower curve
+        ctx.bezierCurveTo(-44, 82, -68, 44, -70, 4);
+        // Left upper lobe
+        ctx.bezierCurveTo(-72, -38, -42, -62, -16, -54);
+        ctx.bezierCurveTo(-8, -52, -4, -48, 0, -48);
+        ctx.closePath();
+        ctx.fill();
+
+        // Leaf angled ~36 deg top-right
+        ctx.beginPath();
+        ctx.moveTo(2, -58);
+        ctx.bezierCurveTo(2, -82, 20, -98, 40, -100);
+        ctx.bezierCurveTo(42, -78, 26, -58, 2, -58);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.restore();
+        const tex = new THREE.CanvasTexture(canvas);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = 8;
+        return tex;
+      }
+
+      function createRoundedRectShape(w, h, r) {
+        const shape = new THREE.Shape();
+        const hw = w / 2;
+        const hh = h / 2;
+        const rr = Math.min(r, hw, hh);
+        shape.moveTo(-hw + rr, -hh);
+        shape.lineTo(hw - rr, -hh);
+        shape.quadraticCurveTo(hw, -hh, hw, -hh + rr);
+        shape.lineTo(hw, hh - rr);
+        shape.quadraticCurveTo(hw, hh, hw - rr, hh);
+        shape.lineTo(-hw + rr, hh);
+        shape.quadraticCurveTo(-hw, hh, -hw, hh - rr);
+        shape.lineTo(-hw, -hh + rr);
+        shape.quadraticCurveTo(-hw, -hh, -hw + rr, -hh);
+        return shape;
+      }
+
+      function createExtrudedSlab(w, h, d, r, bevel = 0.08, segments = 16) {
+        const shape = createRoundedRectShape(w, h, r);
+        const geom = new THREE.ExtrudeGeometry(shape, {
+          depth: Math.max(0.01, d - bevel * 2),
+          bevelEnabled: true,
+          bevelSegments: 8,
+          steps: 1,
+          bevelSize: bevel,
+          bevelThickness: bevel,
+          curveSegments: segments,
+        });
+        geom.center();
+        return geom;
+      }
+
+      function createStudioEnvironment(renderer, finishPalette) {
+        const pmrem = new THREE.PMREMGenerator(renderer);
+        const envScene = new THREE.Scene();
+        envScene.background = new THREE.Color(finishPalette.envBase);
+
+        // Large overhead softbox
+        const makePanel = (color, intensity, w, h, pos, rot) => {
+          const mat = new THREE.MeshBasicMaterial({
+            color: new THREE.Color(color).multiplyScalar(intensity),
+            side: THREE.DoubleSide,
+          });
+          const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+          mesh.position.set(...pos);
+          mesh.rotation.set(...rot);
+          envScene.add(mesh);
+        };
+
+        // Main overhead key softbox (gives crisp specular across camera rings & bevels)
+        makePanel(finishPalette.keyLight, 3.6, 18, 9, [0, 10, 6], [Math.PI / 2.4, 0, 0]);
+        // Left rim strip (sculpts the left aluminum edge just like the reference!)
+        makePanel(finishPalette.rimLight, 4.4, 3.5, 16, [-11, 2, 5], [0, Math.PI / 2.6, 0]);
+        // Right subtle warm/tinted fill panel
+        makePanel(finishPalette.fillLight, 1.9, 10, 12, [11, 1, 7], [0, -Math.PI / 2.6, 0]);
+        // Lower bounce strip
+        makePanel(finishPalette.envBase, 1.4, 16, 10, [0, -10, 5], [-Math.PI / 2, 0, 0]);
+        // Sharp specular accent strip for optical lenses
+        makePanel("#ffffff", 5.5, 1.8, 12, [-5, 7, 11], [0.4, 0.35, 0]);
+        // Negative fill (dark absorber flag) for rich metallic contrast!
+        makePanel("#050306", 1.0, 12, 16, [5, -1, 12], [0, -0.35, 0]);
+
+        const envRT = pmrem.fromScene(envScene, 0.03);
+        pmrem.dispose();
+        return envRT.texture;
+      }
+
+      // Finish physical materials & matching studio lighting palettes
+      const FINISH_STYLES = {
+        burgundy: {
+          metal: "#6B172F",
+          glass: "#5C1429",
+          plateau: "#68162D",
+          mark: "#320714",
+          roughness: 0.27,
+          metalness: 0.84,
+          envBase: "#24060F",
+          keyLight: "#FFF0F4",
+          rimLight: "#F7D3DE",
+          fillLight: "#A62849",
+          bgDeep: "#21050D",
+          bgMid: "#561024",
+          bgGlow: "#861D3A",
+        },
+        glacier: {
+          metal: "#79A3BF",
+          glass: "#6A94B0",
+          plateau: "#739CB8",
+          mark: "#41657D",
+          roughness: 0.27,
+          metalness: 0.84,
+          envBase: "#172B3B",
+          keyLight: "#F2FAFF",
+          rimLight: "#D2EEFF",
+          fillLight: "#558BB0",
+          bgDeep: "#142736",
+          bgMid: "#2B516D",
+          bgGlow: "#5284A6",
+        },
+        silver: {
+          metal: "#D4D8DF",
+          glass: "#C4C9D1",
+          plateau: "#CFD4DC",
+          mark: "#8D939E",
+          roughness: 0.24,
+          metalness: 0.9,
+          envBase: "#2A2D33",
+          keyLight: "#FFFFFF",
+          rimLight: "#F2F5FA",
+          fillLight: "#98A0AD",
+          bgDeep: "#26282C",
+          bgMid: "#4F545D",
+          bgGlow: "#7E8592",
+        },
+        black: {
+          metal: "#252830",
+          glass: "#1C1E24",
+          plateau: "#22252C",
+          mark: "#0F1014",
+          roughness: 0.29,
+          metalness: 0.86,
+          envBase: "#0C0E12",
+          keyLight: "#EDF2FA",
+          rimLight: "#CBD5E6",
+          fillLight: "#4B5263",
+          bgDeep: "#090A0D",
+          bgMid: "#1B1D23",
+          bgGlow: "#3B404E",
+        },
+        "space-black": {
+          metal: "#24272E",
+          glass: "#1A1C21",
+          plateau: "#202329",
+          mark: "#111317",
+          roughness: 0.27,
+          metalness: 0.88,
+          envBase: "#0B0D11",
+          keyLight: "#F0F4FA",
+          rimLight: "#C8D1E0",
+          fillLight: "#464D5E",
+          bgDeep: "#090A0D",
+          bgMid: "#1B1D23",
+          bgGlow: "#383D4A",
+        },
+        "sky-blue": {
+          metal: "#88AFCF",
+          glass: "#79A0C0",
+          plateau: "#82A8C8",
+          mark: "#4A6E8C",
+          roughness: 0.26,
+          metalness: 0.86,
+          envBase: "#182D42",
+          keyLight: "#F3FAFF",
+          rimLight: "#D7ECFF",
+          fillLight: "#5B8DB8",
+          bgDeep: "#182D42",
+          bgMid: "#345C82",
+          bgGlow: "#5E90BC",
+        },
+        midnight: {
+          metal: "#222B3B",
+          glass: "#1A222F",
+          plateau: "#1F2837",
+          mark: "#11161F",
+          roughness: 0.27,
+          metalness: 0.88,
+          envBase: "#0D131D",
+          keyLight: "#EAF2FF",
+          rimLight: "#B8CCE8",
+          fillLight: "#3F5170",
+          bgDeep: "#0B1018",
+          bgMid: "#1B2536",
+          bgGlow: "#384B6B",
+        },
+        starlight: {
+          metal: "#DDD3C2",
+          glass: "#CFC4B1",
+          plateau: "#D7CCB9",
+          mark: "#9B907E",
+          roughness: 0.25,
+          metalness: 0.86,
+          envBase: "#322B22",
+          keyLight: "#FFFBF2",
+          rimLight: "#F7EBDA",
+          fillLight: "#9D8E78",
+          bgDeep: "#363028",
+          bgMid: "#665B4B",
+          bgGlow: "#968771",
+        },
+        "space-gray": {
+          metal: "#6B7078",
+          glass: "#5E626A",
+          plateau: "#656A72",
+          mark: "#3F4349",
+          roughness: 0.26,
+          metalness: 0.88,
+          envBase: "#22252A",
+          keyLight: "#FFFFFF",
+          rimLight: "#E2E6ED",
+          fillLight: "#767C87",
+          bgDeep: "#22252A",
+          bgMid: "#474C55",
+          bgGlow: "#717884",
+        },
+        blue: {
+          metal: "#7FA1BE",
+          glass: "#7192AF",
+          plateau: "#789AB7",
+          mark: "#486884",
+          roughness: 0.26,
+          metalness: 0.84,
+          envBase: "#182D42",
+          keyLight: "#F3FAFF",
+          rimLight: "#D2EAFF",
+          fillLight: "#5A8BB3",
+          bgDeep: "#182D42",
+          bgMid: "#345C82",
+          bgGlow: "#5B8DB8",
+        },
+        purple: {
+          metal: "#988BB4",
+          glass: "#897BA6",
+          plateau: "#9083AC",
+          mark: "#584C72",
+          roughness: 0.26,
+          metalness: 0.82,
+          envBase: "#241D34",
+          keyLight: "#FBF7FF",
+          rimLight: "#E5DAFA",
+          fillLight: "#77649F",
+          bgDeep: "#251E35",
+          bgMid: "#4D3E6B",
+          bgGlow: "#76629E",
+        },
+        sage: {
+          metal: "#758B7A",
+          glass: "#687E6D",
+          plateau: "#708675",
+          mark: "#415546",
+          roughness: 0.26,
+          metalness: 0.82,
+          envBase: "#18251E",
+          keyLight: "#F5FFF8",
+          rimLight: "#D6ECDC",
+          fillLight: "#5B7D69",
+          bgDeep: "#18251E",
+          bgMid: "#365041",
+          bgGlow: "#5B7D69",
+        },
+        lavender: {
+          metal: "#9A8EB6",
+          glass: "#8C80A8",
+          plateau: "#9387AF",
+          mark: "#5C5175",
+          roughness: 0.26,
+          metalness: 0.8,
+          envBase: "#251E35",
+          keyLight: "#FCF8FF",
+          rimLight: "#E4D9FA",
+          fillLight: "#76629E",
+          bgDeep: "#251E35",
+          bgMid: "#4D3E6B",
+          bgGlow: "#76629E",
+        },
+        "mist-blue": {
+          metal: "#82A3BE",
+          glass: "#7495B0",
+          plateau: "#7B9CB7",
+          mark: "#496984",
+          roughness: 0.26,
+          metalness: 0.82,
+          envBase: "#142736",
+          keyLight: "#F3FAFF",
+          rimLight: "#D2EAFF",
+          fillLight: "#4E7F9F",
+          bgDeep: "#142736",
+          bgMid: "#2B516D",
+          bgGlow: "#4E7F9F",
+        },
+        white: {
+          metal: "#EEF0F4",
+          glass: "#F4F6F9",
+          plateau: "#ECEEF2",
+          mark: "#B8BEC9",
+          roughness: 0.16,
+          metalness: 0.15,
+          envBase: "#272A30",
+          keyLight: "#FFFFFF",
+          rimLight: "#FFFFFF",
+          fillLight: "#A6B0C0",
+          bgDeep: "#272A30",
+          bgMid: "#4C535E",
+          bgGlow: "#788291",
+        },
+        "dark-bronze": {
+          metal: "#7B503B",
+          glass: "#623F2E",
+          plateau: "#724936",
+          mark: "#42271B",
+          roughness: 0.26,
+          metalness: 0.88,
+          envBase: "#221610",
+          keyLight: "#FFF5EC",
+          rimLight: "#F0C9AE",
+          fillLight: "#8A5B42",
+          bgDeep: "#221610",
+          bgMid: "#513324",
+          bgGlow: "#82543B",
+        },
+        "light-gold": {
+          metal: "#DFCCA9",
+          glass: "#CDB994",
+          plateau: "#D7C39F",
+          mark: "#948160",
+          roughness: 0.24,
+          metalness: 0.88,
+          envBase: "#322B22",
+          keyLight: "#FFFBF0",
+          rimLight: "#F7E9CE",
+          fillLight: "#9E8D70",
+          bgDeep: "#363028",
+          bgMid: "#665B4B",
+          bgGlow: "#94856F",
+        },
+        "natural-titanium": {
+          metal: "#ABA397",
+          glass: "#989084",
+          plateau: "#A39B8F",
+          mark: "#696359",
+          roughness: 0.3,
+          metalness: 0.9,
+          envBase: "#24221F",
+          keyLight: "#FFFDF8",
+          rimLight: "#EDE5DA",
+          fillLight: "#827A6F",
+          bgDeep: "#24221F",
+          bgMid: "#4E4942",
+          bgGlow: "#7B746A",
+        },
+        natural: {
+          metal: "#ACA498",
+          glass: "#989084",
+          plateau: "#A49C90",
+          mark: "#696359",
+          roughness: 0.3,
+          metalness: 0.9,
+          envBase: "#24221F",
+          keyLight: "#FFFDF8",
+          rimLight: "#EDE5DA",
+          fillLight: "#827A6F",
+          bgDeep: "#24221F",
+          bgMid: "#4E4942",
+          bgGlow: "#7B746A",
+        },
+        olive: {
+          metal: "#566141",
+          glass: "#4A5437",
+          plateau: "#505B3C",
+          mark: "#303823",
+          roughness: 0.58,
+          metalness: 0.14,
+          envBase: "#1E2216",
+          keyLight: "#F8FAEF",
+          rimLight: "#DCE4C9",
+          fillLight: "#6F7C53",
+          bgDeep: "#1E2216",
+          bgMid: "#424B30",
+          bgGlow: "#6A764F",
+        },
+      };
+
+      function getFinishStyle(finishId) {
+        return FINISH_STYLES[finishId] || FINISH_STYLES.burgundy;
+      }
+
+      // ---------- Reusable Optical Camera Lens Builder ----------
+      function buildCameraLens(outerR, barrelH, metalMat) {
+        const g = new THREE.Group();
+
+        // Outer machined anodized aluminum bezel wall (open-ended cylinder to avoid cap z-fighting)
+        const bezelGeom = new THREE.CylinderGeometry(outerR, outerR * 1.045, barrelH, 64, 1, true);
+        bezelGeom.rotateX(Math.PI / 2);
+        const bezel = new THREE.Mesh(bezelGeom, metalMat);
+        bezel.position.z = barrelH * 0.5;
+        g.add(bezel);
+
+        // Chamfered metallic outer rim ring
+        const lipGeom = new THREE.TorusGeometry(outerR * 0.94, outerR * 0.065, 24, 64);
+        const lipMat = metalMat.clone();
+        lipMat.roughness = Math.max(0.14, metalMat.roughness - 0.12);
+        lipMat.metalness = Math.min(0.96, metalMat.metalness + 0.06);
+        const lip = new THREE.Mesh(lipGeom, lipMat);
+        lip.position.z = barrelH;
+        g.add(lip);
+
+        // Pure neutral obsidian black inner lens well (recessed cleanly below rim, envMap dimmed so never tinted)
+        const darkHousingMat = new THREE.MeshPhysicalMaterial({
+          color: "#050608",
+          roughness: 0.28,
+          metalness: 0.15,
+          envMapIntensity: 0.18,
+        });
+        const backingDisc = new THREE.Mesh(new THREE.CircleGeometry(outerR * 0.92, 64), darkHousingMat);
+        backingDisc.position.z = barrelH * 0.72;
+        g.add(backingDisc);
+
+        // Matte black stepped baffle ring
+        const baffleRing = new THREE.Mesh(
+          new THREE.RingGeometry(outerR * 0.54, outerR * 0.85, 64),
+          new THREE.MeshStandardMaterial({
+            color: "#0B0C10",
+            roughness: 0.45,
+            metalness: 0.25,
+            envMapIntensity: 0.2,
+          })
+        );
+        baffleRing.position.z = barrelH * 0.80;
+        g.add(baffleRing);
+
+        // Stepped black inner barrel lip
+        const innerLip = new THREE.Mesh(
+          new THREE.TorusGeometry(outerR * 0.54, outerR * 0.035, 16, 64),
+          new THREE.MeshStandardMaterial({
+            color: "#1B1E26",
+            roughness: 0.3,
+            metalness: 0.55,
+            envMapIntensity: 0.35,
+          })
+        );
+        innerLip.position.z = barrelH * 0.85;
+        g.add(innerLip);
+
+        // Deep black optical aperture core
+        const opticCore = new THREE.Mesh(
+          new THREE.CircleGeometry(outerR * 0.44, 48),
+          new THREE.MeshPhysicalMaterial({
+            color: "#030407",
+            roughness: 0.06,
+            metalness: 0.05,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.03,
+            envMapIntensity: 0.35,
+          })
+        );
+        opticCore.position.z = barrelH * 0.90;
+        g.add(opticCore);
+
+        // Subtle sapphire-indigo anti-reflective internal lens crescent
+        const arCoat = new THREE.Mesh(
+          new THREE.RingGeometry(outerR * 0.12, outerR * 0.24, 32, 1, Math.PI * 0.15, Math.PI * 0.65),
+          new THREE.MeshBasicMaterial({
+            color: "#304878",
+            transparent: true,
+            opacity: 0.42,
+          })
+        );
+        arCoat.position.set(-outerR * 0.03, outerR * 0.03, barrelH * 0.94);
+        g.add(arCoat);
+
+        // Neutral specular highlight arc on outer sapphire cover crystal
+        const crystalGlint = new THREE.Mesh(
+          new THREE.RingGeometry(outerR * 0.68, outerR * 0.78, 48, 1, Math.PI * 0.58, Math.PI * 0.34),
+          new THREE.MeshBasicMaterial({
+            color: "#E8EEF8",
+            transparent: true,
+            opacity: 0.16,
+          })
+        );
+        crystalGlint.position.z = barrelH * 0.98;
+        g.add(crystalGlint);
+
+        return g;
+      }
+
+      // ---------- 1. iPhone 18 Pro / 18 Pro Max Builder ----------
+      // Scale: 1 unit = 10 mm. iPhone 18 Pro = 7.19 x 15.00 x 0.875 units.
+      function buildIPhoneProModel(finishId, isMax = false) {
+        const style = getFinishStyle(finishId);
+        const W = isMax ? 7.8 : 7.19;
+        const H = isMax ? 16.34 : 15.0;
+        const D = 0.875;
+        const R = isMax ? 1.18 : 1.12;
+
+        const root = new THREE.Group();
+
+        const metalMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          metalness: style.metalness,
+          roughness: style.roughness,
+          clearcoat: 0.25,
+          clearcoatRoughness: 0.28,
+          bumpMap: ANODIZED_BUMP,
+          bumpScale: 0.004,
+          envMapIntensity: 1.55,
+        });
+
+        const backGlassMat = new THREE.MeshPhysicalMaterial({
+          color: style.glass,
+          metalness: style.metalness * 0.48,
+          roughness: Math.min(0.45, style.roughness + 0.14),
+          clearcoat: 0.65,
+          clearcoatRoughness: 0.22,
+          envMapIntensity: 1.35,
+        });
+
+        const plateauMat = new THREE.MeshPhysicalMaterial({
+          color: style.plateau,
+          metalness: style.metalness,
+          roughness: Math.max(0.18, style.roughness - 0.04),
+          clearcoat: 0.35,
+          clearcoatRoughness: 0.2,
+          bumpMap: ANODIZED_BUMP,
+          bumpScale: 0.003,
+          envMapIntensity: 1.7,
+        });
+
+        // Main aluminum unibody chassis
+        const bodyGeom = createExtrudedSlab(W, H, D, R, 0.12, 24);
+        const body = new THREE.Mesh(bodyGeom, metalMat);
+        root.add(body);
+
+        // Front Ceramic Shield 2 display glass (back side of our back-facing default model)
+        const screenGeom = createRoundedRectShape(W - 0.32, H - 0.32, R - 0.14);
+        const screenMesh = new THREE.Mesh(
+          new THREE.ShapeGeometry(screenGeom, 20),
+          new THREE.MeshPhysicalMaterial({
+            color: "#090B0E",
+            roughness: 0.06,
+            metalness: 0.1,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.04,
+          })
+        );
+        screenMesh.rotation.y = Math.PI;
+        screenMesh.position.z = -D / 2 - 0.015;
+        root.add(screenMesh);
+
+        // Dynamic Island pill on front display
+        const islandGeom = createRoundedRectShape(1.8, 0.48, 0.24);
+        const island = new THREE.Mesh(
+          new THREE.ShapeGeometry(islandGeom, 12),
+          new THREE.MeshBasicMaterial({ color: "#020203" })
+        );
+        island.rotation.y = Math.PI;
+        island.position.set(0, H / 2 - 0.92, -D / 2 - 0.025);
+        root.add(island);
+
+        // Full-width horizontal Camera Plateau (exact 17 Pro / 18 Pro unibody architecture)
+        const plateauW = W - 0.48;
+        const plateauH = isMax ? 4.45 : 4.25;
+        const plateauY = H / 2 - plateauH / 2 - 0.34;
+        const plateauD = 0.34;
+        const plateauGeom = createExtrudedSlab(plateauW, plateauH, plateauD, 0.88, 0.11, 24);
+        const plateau = new THREE.Mesh(plateauGeom, plateauMat);
+        plateau.position.set(0, plateauY, D / 2 + plateauD * 0.32);
+        root.add(plateau);
+
+        // Lower Ceramic Shield back glass inset (exact flush rounded rectangle below plateau)
+        const insetW = W - 0.86;
+        const insetH = H - plateauH - 1.52;
+        const insetY = -H / 2 + insetH / 2 + 0.56;
+        const insetGeom = createExtrudedSlab(insetW, insetH, 0.06, 0.72, 0.02, 20);
+        const inset = new THREE.Mesh(insetGeom, backGlassMat);
+        inset.position.set(0, insetY, D / 2 + 0.012);
+        root.add(inset);
+
+        // Accurately centered Apple mark on the lower Ceramic Shield back panel
+        // (Measured against official iPhone 18 Pro back proportions: centered horizontally,
+        // and centered vertically within the back glass panel — ~48% from bottom of full chassis)
+        const markSize = isMax ? 2.15 : 1.98;
+        const markTex = createAppleMarkCanvas(style.mark);
+        const markMat = new THREE.MeshPhysicalMaterial({
+          map: markTex,
+          transparent: true,
+          opacity: 0.72,
+          roughness: 0.18,
+          metalness: 0.35,
+          clearcoat: 0.6,
+          depthWrite: false,
+        });
+        const markPlane = new THREE.Mesh(
+          new THREE.PlaneGeometry(markSize, markSize),
+          markMat
+        );
+        // Official centered placement (strictly lower than the mockup's inflated logo!)
+        markPlane.position.set(0, insetY + 0.12, D / 2 + 0.055);
+        root.add(markPlane);
+
+        // Three Pro Fusion camera lenses (exact triangular cluster on the left side of plateau)
+        const lensR = isMax ? 0.86 : 0.82;
+        const lensH = 0.28;
+        const lensZ = D / 2 + plateauD * 0.78;
+        const leftColX = -plateauW / 2 + 1.18;
+        const midColX = leftColX + 1.68;
+        const topRowY = plateauY + 0.96;
+        const botRowY = plateauY - 0.96;
+
+        // Top-left: Ultra Wide / Main
+        const lens1 = buildCameraLens(lensR, lensH, plateauMat);
+        lens1.position.set(leftColX, topRowY, lensZ);
+        root.add(lens1);
+
+        // Bottom-left: Fusion Main (variable aperture)
+        const lens2 = buildCameraLens(lensR, lensH, plateauMat);
+        lens2.position.set(leftColX, botRowY, lensZ);
+        root.add(lens2);
+
+        // Middle-right of triangle: 48MP Telephoto tetraprism
+        const lens3 = buildCameraLens(lensR, lensH, plateauMat);
+        lens3.position.set(midColX, plateauY, lensZ);
+        root.add(lens3);
+
+        // Right column of plateau: Adaptive True Tone Flash, Microphone pinhole, LiDAR Scanner
+        const rightColX = plateauW / 2 - 0.88;
+
+        // Adaptive True Tone Flash (warm pearl diffuser + subtle inner ring)
+        const flashOuter = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.36, 0.36, 0.05, 36).rotateX(Math.PI / 2),
+          new THREE.MeshPhysicalMaterial({
+            color: "#F3EAE0",
+            roughness: 0.25,
+            metalness: 0.1,
+            clearcoat: 0.9,
+          })
+        );
+        flashOuter.position.set(rightColX, plateauY + 1.02, lensZ + 0.01);
+        root.add(flashOuter);
+
+        // Mic pinhole
+        const mic = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.085, 0.085, 0.06, 20).rotateX(Math.PI / 2),
+          new THREE.MeshBasicMaterial({ color: "#08080A" })
+        );
+        mic.position.set(rightColX, plateauY + 0.02, lensZ + 0.01);
+        root.add(mic);
+
+        // LiDAR Scanner
+        const lidar = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.37, 0.37, 0.05, 36).rotateX(Math.PI / 2),
+          new THREE.MeshPhysicalMaterial({
+            color: "#090A0E",
+            roughness: 0.08,
+            metalness: 0.15,
+            clearcoat: 1.0,
+          })
+        );
+        lidar.position.set(rightColX, plateauY - 1.02, lensZ + 0.01);
+        root.add(lidar);
+
+        // Side buttons (left rail when looking at back = Side Button + Camera Control; right rail = Action + Volume)
+        const addSideButton = (xSign, yPos, len, thickness = 0.24) => {
+          const bGeom = createExtrudedSlab(0.14, len, thickness, 0.06, 0.03, 10);
+          const btn = new THREE.Mesh(bGeom, metalMat);
+          btn.position.set(xSign * (W / 2 + 0.03), yPos, 0);
+          root.add(btn);
+        };
+        // Left edge of back view: Side Power button & Camera Control capacitive strip
+        addSideButton(-1, 2.2, 2.05, 0.25);
+        addSideButton(-1, -2.55, 1.55, 0.22);
+        // Right edge of back view: Action button + Volume Up + Volume Down
+        addSideButton(1, 3.85, 0.85, 0.24);
+        addSideButton(1, 2.1, 1.45, 0.24);
+        addSideButton(1, 0.35, 1.45, 0.24);
+
+        return { root, setProgress: () => {} };
+      }
+
+      // ---------- 2. iPhone 17 Builder (Dual vertical pill camera) ----------
+      function buildIPhone17Model(finishId) {
+        const style = getFinishStyle(finishId);
+        const W = 7.15;
+        const H = 14.96;
+        const D = 0.795;
+        const R = 1.1;
+        const root = new THREE.Group();
+
+        const metalMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          metalness: style.metalness,
+          roughness: style.roughness,
+          clearcoat: 0.3,
+          bumpMap: ANODIZED_BUMP,
+          bumpScale: 0.003,
+          envMapIntensity: 1.5,
+        });
+        const glassMat = new THREE.MeshPhysicalMaterial({
+          color: style.glass,
+          metalness: 0.18,
+          roughness: 0.24,
+          clearcoat: 0.85,
+          clearcoatRoughness: 0.12,
+          envMapIntensity: 1.45,
+        });
+
+        root.add(new THREE.Mesh(createExtrudedSlab(W, H, D, R, 0.1, 24), metalMat));
+
+        const backPlate = new THREE.Mesh(
+          createExtrudedSlab(W - 0.22, H - 0.22, 0.05, R - 0.08, 0.02, 20),
+          glassMat
+        );
+        backPlate.position.z = D / 2 + 0.005;
+        root.add(backPlate);
+
+        // Vertical pill camera island (upper-left)
+        const pillW = 1.95;
+        const pillH = 3.95;
+        const pillX = -W / 2 + 1.55;
+        const pillY = H / 2 - 2.55;
+        const pill = new THREE.Mesh(
+          createExtrudedSlab(pillW, pillH, 0.26, 0.96, 0.08, 24),
+          metalMat
+        );
+        pill.position.set(pillX, pillY, D / 2 + 0.12);
+        root.add(pill);
+
+        const lensTop = buildCameraLens(0.76, 0.26, metalMat);
+        lensTop.position.set(pillX, pillY + 0.92, D / 2 + 0.25);
+        root.add(lensTop);
+
+        const lensBot = buildCameraLens(0.76, 0.26, metalMat);
+        lensBot.position.set(pillX, pillY - 0.92, D / 2 + 0.25);
+        root.add(lensBot);
+
+        // Flash beside vertical pill
+        const flash = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.28, 0.28, 0.05, 32).rotateX(Math.PI / 2),
+          new THREE.MeshPhysicalMaterial({ color: "#F5ECE2", roughness: 0.25, clearcoat: 0.8 })
+        );
+        flash.position.set(pillX + 1.55, pillY, D / 2 + 0.05);
+        root.add(flash);
+
+        // Centered Apple mark
+        const markTex = createAppleMarkCanvas(style.mark);
+        const mark = new THREE.Mesh(
+          new THREE.PlaneGeometry(1.9, 1.9),
+          new THREE.MeshPhysicalMaterial({ map: markTex, transparent: true, opacity: 0.65, roughness: 0.2, depthWrite: false })
+        );
+        mark.position.set(0, -0.35, D / 2 + 0.05);
+        root.add(mark);
+
+        return { root, setProgress: () => {} };
+      }
+
+      // ---------- 3. MacBook Pro 14" & MacBook Air 13" Builder ----------
+      function buildMacBookModel(finishId, isAir = false) {
+        const style = getFinishStyle(finishId);
+        // Scale: 1 unit = 25 mm
+        const W = isAir ? 12.16 : 12.5;
+        const D = isAir ? 8.6 : 8.85;
+        const baseH = isAir ? 0.30 : 0.44;
+        const lidH = isAir ? 0.15 : 0.18;
+
+        const root = new THREE.Group();
+        const metalMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          metalness: style.metalness,
+          roughness: style.roughness,
+          clearcoat: 0.22,
+          bumpMap: ANODIZED_BUMP,
+          bumpScale: 0.003,
+          envMapIntensity: 1.65,
+        });
+
+        // Base chassis
+        const baseGeom = createExtrudedSlab(W, D, baseH, 0.55, 0.08, 20);
+        baseGeom.rotateX(Math.PI / 2);
+        const base = new THREE.Mesh(baseGeom, metalMat);
+        base.position.y = baseH / 2;
+        root.add(base);
+
+        // Keyboard well (dark anodized recess + subtle key grid)
+        const keyWellMat = new THREE.MeshStandardMaterial({
+          color: "#101216",
+          roughness: 0.62,
+          metalness: 0.25,
+        });
+        const keyWell = new THREE.Mesh(
+          new THREE.BoxGeometry(W * 0.82, 0.04, D * 0.42),
+          keyWellMat
+        );
+        keyWell.position.set(0, baseH + 0.005, -D * 0.09);
+        root.add(keyWell);
+
+        // Sculpted key rows
+        const keyMat = new THREE.MeshStandardMaterial({ color: "#1A1D24", roughness: 0.45, metalness: 0.15 });
+        for (let row = 0; row < 5; row++) {
+          const cols = row === 4 ? 8 : 13;
+          for (let col = 0; col < cols; col++) {
+            const kw = (W * 0.78) / cols - 0.06;
+            const kd = (D * 0.38) / 5 - 0.06;
+            const key = new THREE.Mesh(new THREE.BoxGeometry(kw, 0.05, kd), keyMat);
+            const x = -W * 0.39 + (col + 0.5) * ((W * 0.78) / cols);
+            const z = -D * 0.28 + (row + 0.5) * ((D * 0.38) / 5);
+            key.position.set(x, baseH + 0.03, z);
+            root.add(key);
+          }
+        }
+
+        // Force Touch trackpad
+        const trackpadMat = metalMat.clone();
+        trackpadMat.roughness = 0.2;
+        const trackpad = new THREE.Mesh(
+          new THREE.BoxGeometry(W * 0.36, 0.02, D * 0.30),
+          trackpadMat
+        );
+        trackpad.position.set(0, baseH + 0.008, D * 0.30);
+        root.add(trackpad);
+
+        // Side ports (MagSafe 3 + Thunderbolt 5 / USB-C)
+        const portMat = new THREE.MeshBasicMaterial({ color: "#090A0D" });
+        for (let i = 0; i < (isAir ? 2 : 3); i++) {
+          const port = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.11, 0.38), portMat);
+          port.position.set(-W / 2 - 0.01, baseH * 0.55, -D * 0.28 + i * 0.72);
+          root.add(port);
+        }
+
+        // Hinged lid pivot at rear edge
+        const lidPivot = new THREE.Group();
+        lidPivot.position.set(0, baseH + 0.02, -D / 2 + 0.25);
+        root.add(lidPivot);
+
+        const lidGeom = createExtrudedSlab(W, D, lidH, 0.55, 0.06, 20);
+        lidGeom.rotateX(Math.PI / 2);
+        const lid = new THREE.Mesh(lidGeom, metalMat);
+        lid.position.set(0, lidH / 2, D / 2 - 0.25);
+        lidPivot.add(lid);
+
+        // Glossy black display bezel + luminous CHROMA gradient screen
+        const screenCanvas = document.createElement("canvas");
+        screenCanvas.width = 512;
+        screenCanvas.height = 320;
+        const sctx = screenCanvas.getContext("2d");
+        const grad = sctx.createRadialGradient(256, 150, 30, 256, 160, 320);
+        grad.addColorStop(0, style.bgGlow);
+        grad.addColorStop(0.55, style.bgMid);
+        grad.addColorStop(1, "#090A0E");
+        sctx.fillStyle = grad;
+        sctx.fillRect(0, 0, 512, 320);
+        // Subtle editorial wave
+        sctx.fillStyle = "rgba(255,255,255,0.08)";
+        sctx.beginPath();
+        sctx.ellipse(256, 165, 220, 75, -0.22, 0, Math.PI * 2);
+        sctx.fill();
+        const screenTex = new THREE.CanvasTexture(screenCanvas);
+        screenTex.colorSpace = THREE.SRGBColorSpace;
+
+        const bezelMesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(W - 0.3, D - 0.35),
+          new THREE.MeshPhysicalMaterial({ color: "#050608", roughness: 0.06, clearcoat: 1.0 })
+        );
+        bezelMesh.rotation.x = Math.PI / 2;
+        bezelMesh.position.set(0, -0.01, D / 2 - 0.25);
+        lidPivot.add(bezelMesh);
+
+        const displayMesh = new THREE.Mesh(
+          new THREE.PlaneGeometry(W - 0.72, D - 0.85),
+          new THREE.MeshBasicMaterial({ map: screenTex })
+        );
+        displayMesh.rotation.x = Math.PI / 2;
+        displayMesh.position.set(0, -0.025, D / 2 - 0.22);
+        lidPivot.add(displayMesh);
+
+        // Back lid Apple mark (centered)
+        const lidMark = new THREE.Mesh(
+          new THREE.PlaneGeometry(2.1, 2.1),
+          new THREE.MeshPhysicalMaterial({
+            map: createAppleMarkCanvas(style.mark),
+            transparent: true,
+            opacity: 0.72,
+            roughness: 0.14,
+            metalness: 0.5,
+            depthWrite: false,
+          })
+        );
+        lidMark.rotation.x = -Math.PI / 2;
+        lidMark.position.set(0, lidH + 0.015, D / 2 - 0.25);
+        lidPivot.add(lidMark);
+
+        // Default open angle ~106 deg
+        const setLidAngle = (deg) => {
+          lidPivot.rotation.x = -(deg * Math.PI) / 180;
+        };
+        setLidAngle(106);
+
+        return {
+          root,
+          setProgress: (t) => {
+            // Smoothly open from 18° (edge light on opening lid) to 108°
+            const eased = 1 - Math.pow(1 - t, 3);
+            setLidAngle(18 + eased * 90);
+          },
+        };
+      }
+
+      // ---------- 4. iPad Pro 13" (5.1 mm) & iPad Air 11" (6.1 mm) Builder ----------
+      function buildIPadModel(finishId, isAir = false) {
+        const style = getFinishStyle(finishId);
+        // Scale: 1 unit = 20 mm
+        const W = isAir ? 8.92 : 10.78;
+        const H = isAir ? 12.38 : 14.08;
+        const D = isAir ? 0.305 : 0.255;
+        const R = 0.65;
+
+        const root = new THREE.Group();
+        const metalMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          metalness: style.metalness,
+          roughness: style.roughness,
+          clearcoat: 0.26,
+          bumpMap: ANODIZED_BUMP,
+          bumpScale: 0.003,
+          envMapIntensity: 1.65,
+        });
+
+        root.add(new THREE.Mesh(createExtrudedSlab(W, H, D, R, 0.06, 20), metalMat));
+
+        // Front Ultra Retina XDR display
+        const screenCanvas = document.createElement("canvas");
+        screenCanvas.width = 512;
+        screenCanvas.height = 680;
+        const ctx = screenCanvas.getContext("2d");
+        const grad = ctx.createLinearGradient(0, 0, 512, 680);
+        grad.addColorStop(0, "#0A0C12");
+        grad.addColorStop(0.45, style.bgMid);
+        grad.addColorStop(0.8, style.bgGlow);
+        grad.addColorStop(1, "#0B0D12");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, 512, 680);
+        // Crisp luminous studio arc on Tandem OLED
+        const rad = ctx.createRadialGradient(340, 230, 10, 320, 260, 270);
+        rad.addColorStop(0, "rgba(255,255,255,0.28)");
+        rad.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = rad;
+        ctx.fillRect(0, 0, 512, 680);
+        const screenTex = new THREE.CanvasTexture(screenCanvas);
+        screenTex.colorSpace = THREE.SRGBColorSpace;
+
+        const frontBezel = new THREE.Mesh(
+          new THREE.ShapeGeometry(createRoundedRectShape(W - 0.16, H - 0.16, R - 0.05), 18),
+          new THREE.MeshPhysicalMaterial({ color: "#050608", roughness: 0.05, clearcoat: 1.0 })
+        );
+        frontBezel.position.z = D / 2 + 0.01;
+        root.add(frontBezel);
+
+        const screen = new THREE.Mesh(
+          new THREE.PlaneGeometry(W - 0.82, H - 0.82),
+          new THREE.MeshBasicMaterial({ map: screenTex })
+        );
+        screen.position.z = D / 2 + 0.02;
+        root.add(screen);
+
+        // Rear camera island (on -Z face)
+        const camX = -W / 2 + 1.45;
+        const camY = H / 2 - 1.45;
+        if (isAir) {
+          const lens = buildCameraLens(0.42, 0.14, metalMat);
+          lens.rotation.y = Math.PI;
+          lens.position.set(camX, camY, -D / 2 - 0.02);
+          root.add(lens);
+        } else {
+          const sq = new THREE.Mesh(createExtrudedSlab(1.85, 1.85, 0.14, 0.42, 0.04, 16), metalMat);
+          sq.position.set(camX, camY, -D / 2 - 0.06);
+          root.add(sq);
+          const lens = buildCameraLens(0.45, 0.16, metalMat);
+          lens.rotation.y = Math.PI;
+          lens.position.set(camX - 0.35, camY + 0.35, -D / 2 - 0.12);
+          root.add(lens);
+        }
+
+        // Rear centered Apple mark
+        const mark = new THREE.Mesh(
+          new THREE.PlaneGeometry(2.1, 2.1),
+          new THREE.MeshPhysicalMaterial({
+            map: createAppleMarkCanvas(style.mark),
+            transparent: true,
+            opacity: 0.72,
+            roughness: 0.18,
+            depthWrite: false,
+          })
+        );
+        mark.rotation.y = Math.PI;
+        mark.position.set(0, 0, -D / 2 - 0.02);
+        root.add(mark);
+
+        return { root, setProgress: () => {} };
+      }
+
+      // ---------- 5. Apple Watch Series 12 & Ultra 4 Builder ----------
+      function buildWatchModel(finishId, isUltra = false) {
+        const style = getFinishStyle(finishId);
+        // Scale: 1 unit = 10 mm
+        const W = isUltra ? 4.4 : 4.0;
+        const H = isUltra ? 4.9 : 4.6;
+        const D = isUltra ? 1.2 : 0.97;
+        const R = isUltra ? 1.05 : 1.15;
+
+        const root = new THREE.Group();
+        const metalMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          metalness: style.metalness,
+          roughness: style.roughness,
+          clearcoat: 0.35,
+          bumpMap: ANODIZED_BUMP,
+          bumpScale: 0.003,
+          envMapIntensity: 1.75,
+        });
+
+        // Sculpted watch case
+        const caseMesh = new THREE.Mesh(createExtrudedSlab(W, H, D, R, isUltra ? 0.16 : 0.24, 24), metalMat);
+        root.add(caseMesh);
+
+        // Watch face OLED display
+        const faceCanvas = document.createElement("canvas");
+        faceCanvas.width = 512;
+        faceCanvas.height = 600;
+        const fctx = faceCanvas.getContext("2d");
+        fctx.fillStyle = "#040507";
+        fctx.fillRect(0, 0, 512, 600);
+        // Minimal precision dial ticks
+        fctx.save();
+        fctx.translate(256, 300);
+        for (let i = 0; i < 60; i++) {
+          const a = (i / 60) * Math.PI * 2;
+          const major = i % 5 === 0;
+          fctx.strokeStyle = major ? "rgba(255,255,255,0.82)" : "rgba(255,255,255,0.22)";
+          fctx.lineWidth = major ? 5 : 2;
+          fctx.beginPath();
+          fctx.moveTo(Math.cos(a) * (major ? 168 : 182), Math.sin(a) * (major ? 168 : 182));
+          fctx.lineTo(Math.cos(a) * 198, Math.sin(a) * 198);
+          fctx.stroke();
+        }
+        // Subtle chroma ring
+        fctx.strokeStyle = isUltra ? "#FF6A2B" : style.rimLight;
+        fctx.lineWidth = 6;
+        fctx.beginPath();
+        fctx.arc(0, 0, 142, -Math.PI / 2, Math.PI * 0.72);
+        fctx.stroke();
+        // Hands (10:09 classic studio time)
+        fctx.strokeStyle = "#FFFFFF";
+        fctx.lineCap = "round";
+        fctx.lineWidth = 10;
+        fctx.beginPath();
+        fctx.moveTo(0, 0);
+        fctx.lineTo(-76, -54);
+        fctx.stroke();
+        fctx.lineWidth = 7;
+        fctx.beginPath();
+        fctx.moveTo(0, 0);
+        fctx.lineTo(106, -78);
+        fctx.stroke();
+        // Second hand
+        fctx.strokeStyle = isUltra ? "#FF6A2B" : style.bgGlow;
+        fctx.lineWidth = 4;
+        fctx.beginPath();
+        fctx.moveTo(-24, 18);
+        fctx.lineTo(118, 92);
+        fctx.stroke();
+        fctx.fillStyle = "#FFFFFF";
+        fctx.beginPath();
+        fctx.arc(0, 0, 10, 0, Math.PI * 2);
+        fctx.fill();
+        fctx.restore();
+
+        const faceTex = new THREE.CanvasTexture(faceCanvas);
+        faceTex.colorSpace = THREE.SRGBColorSpace;
+        const faceW = W - 0.52;
+        const faceH = H - 0.52;
+        const faceGeom = new THREE.ShapeGeometry(createRoundedRectShape(faceW, faceH, R - 0.22), 24);
+        // Normalize ShapeGeometry UVs cleanly to [0, 1] so watch dial centers edge-to-edge
+        const uvAttr = faceGeom.attributes.uv;
+        const posAttr = faceGeom.attributes.position;
+        for (let i = 0; i < posAttr.count; i++) {
+          uvAttr.setXY(
+            i,
+            (posAttr.getX(i) + faceW / 2) / faceW,
+            (posAttr.getY(i) + faceH / 2) / faceH
+          );
+        }
+        uvAttr.needsUpdate = true;
+
+        const faceMesh = new THREE.Mesh(
+          faceGeom,
+          new THREE.MeshPhysicalMaterial({
+            map: faceTex,
+            emissive: new THREE.Color("#ffffff"),
+            emissiveMap: faceTex,
+            emissiveIntensity: 0.72,
+            roughness: 0.08,
+            metalness: 0.02,
+            clearcoat: 0.85,
+            clearcoatRoughness: 0.06,
+            envMapIntensity: 0.28,
+          })
+        );
+        faceMesh.position.z = D / 2 + 0.025;
+        root.add(faceMesh);
+
+        // Digital Crown + knurled grooves
+        const crown = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.42, 0.42, 0.46, 36).rotateZ(Math.PI / 2),
+          metalMat
+        );
+        crown.position.set(W / 2 + 0.24, 0.95, 0.05);
+        root.add(crown);
+
+        // Crown guard on Ultra 4
+        if (isUltra) {
+          const guard = new THREE.Mesh(createExtrudedSlab(0.45, 2.8, 0.72, 0.16, 0.05, 12), metalMat);
+          guard.position.set(W / 2 + 0.06, 0.3, 0.02);
+          root.add(guard);
+          // International Orange Action Button on left side
+          const actionBtn = new THREE.Mesh(
+            createExtrudedSlab(0.22, 1.3, 0.42, 0.09, 0.03, 12),
+            new THREE.MeshPhysicalMaterial({ color: "#E8561A", roughness: 0.25, metalness: 0.4 })
+          );
+          actionBtn.position.set(-W / 2 - 0.06, 0.25, 0.02);
+          root.add(actionBtn);
+        }
+
+        // Flush side button
+        const sideBtn = new THREE.Mesh(createExtrudedSlab(0.14, 1.25, 0.32, 0.06, 0.02, 10), metalMat);
+        sideBtn.position.set(W / 2 + 0.06, -0.75, 0.02);
+        root.add(sideBtn);
+
+        // Flowing curved band (upper & lower strap arcs)
+        const bandMat = new THREE.MeshPhysicalMaterial({
+          color: isUltra ? "#2B3036" : finishId === "dark-bronze" ? "#3A2821" : finishId === "light-gold" ? "#C9BEA9" : "#1C1E22",
+          roughness: isUltra ? 0.65 : 0.44,
+          metalness: 0.06,
+          bumpMap: isUltra ? WOVEN_BUMP : ANODIZED_BUMP,
+          bumpScale: isUltra ? 0.015 : 0.002,
+        });
+
+        const makeStrapArc = (dir) => {
+          const pts = [];
+          for (let i = 0; i <= 24; i++) {
+            const t = i / 24;
+            const y = dir * (H / 2 - 0.15 + Math.sin(t * Math.PI * 0.78) * 3.8);
+            const z = -(1 - Math.cos(t * Math.PI * 0.85)) * 3.4 - 0.1;
+            pts.push(new THREE.Vector3(0, y, z));
+          }
+          const curve = new THREE.CatmullRomCurve3(pts);
+          const strapW = W * 0.68;
+          const strapShape = createRoundedRectShape(strapW, 0.32, 0.14);
+          const geom = new THREE.ExtrudeGeometry(strapShape, {
+            steps: 96,
+            bevelEnabled: false,
+            extrudePath: curve,
+          });
+          return new THREE.Mesh(geom, bandMat);
+        };
+        root.add(makeStrapArc(1));
+        root.add(makeStrapArc(-1));
+
+        return { root, setProgress: () => {} };
+      }
+
+      // ---------- 6. AirPods Pro 3 & AirPods 5 Builder ----------
+      function buildAirPodsModel(isPro = true) {
+        // Scale: 1 unit = 10 mm
+        const W = isPro ? 6.22 : 5.01;
+        const H = isPro ? 4.72 : 4.62;
+        const D = isPro ? 2.18 : 2.12;
+        const root = new THREE.Group();
+
+        const glossWhite = new THREE.MeshPhysicalMaterial({
+          color: "#F5F7FA",
+          roughness: 0.09,
+          metalness: 0.04,
+          clearcoat: 1.0,
+          clearcoatRoughness: 0.05,
+          envMapIntensity: 1.6,
+        });
+        const innerRecessMat = new THREE.MeshPhysicalMaterial({
+          color: "#DFE3EA",
+          roughness: 0.22,
+          metalness: 0.05,
+        });
+        const darkVentMat = new THREE.MeshStandardMaterial({
+          color: "#14161A",
+          roughness: 0.3,
+          metalness: 0.3,
+        });
+        const chromeMat = new THREE.MeshPhysicalMaterial({
+          color: "#D8DCE3",
+          metalness: 0.96,
+          roughness: 0.08,
+        });
+
+        // Lower body of case
+        const bodyH = H * 0.66;
+        const lowerGeom = createExtrudedSlab(W, bodyH, D, 1.1, 0.38, 24);
+        const lower = new THREE.Mesh(lowerGeom, glossWhite);
+        lower.position.y = -H * 0.17;
+        root.add(lower);
+
+        // Status LED
+        const led = new THREE.Mesh(
+          new THREE.SphereGeometry(0.08, 16, 16),
+          new THREE.MeshBasicMaterial({ color: "#52D273" })
+        );
+        led.position.set(0, 0.1, D / 2 + 0.02);
+        root.add(led);
+
+        // Rear chrome hinge
+        const hinge = new THREE.Mesh(
+          createExtrudedSlab(W * 0.42, 0.34, 0.14, 0.1, 0.03, 12),
+          chromeMat
+        );
+        hinge.position.set(0, bodyH / 2 - H * 0.17, -D / 2 - 0.01);
+        root.add(hinge);
+
+        // Hinged lid pivot at rear top of lower body
+        const lidPivot = new THREE.Group();
+        lidPivot.position.set(0, bodyH / 2 - H * 0.17, -D / 2 + 0.22);
+        root.add(lidPivot);
+
+        const lidH = H * 0.36;
+        const lidGeom = createExtrudedSlab(W, lidH, D, 1.08, 0.34, 24);
+        const lid = new THREE.Mesh(lidGeom, glossWhite);
+        lid.position.set(0, lidH / 2 - 0.02, D / 2 - 0.22);
+        lidPivot.add(lid);
+
+        // Left & right earbuds nestled inside
+        const buildBud = (side) => {
+          const bud = new THREE.Group();
+          // Sculpted acoustic head
+          const head = new THREE.Mesh(new THREE.SphereGeometry(0.86, 32, 24), glossWhite);
+          head.scale.set(1.0, 0.92, 0.88);
+          bud.add(head);
+
+          // Black acoustic mesh / pulse sensor vent
+          const vent = new THREE.Mesh(new THREE.CapsuleGeometry(0.14, 0.32, 8, 16), darkVentMat);
+          vent.position.set(side * 0.28, 0.22, 0.68);
+          vent.rotation.z = side * 0.35;
+          bud.add(vent);
+
+          // Stem
+          const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.22, 2.25, 24), glossWhite);
+          stem.position.set(side * 0.18, -1.25, 0.08);
+          stem.rotation.z = -side * 0.12;
+          bud.add(stem);
+
+          // Chrome charging tip
+          const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.21, 0.18, 0.18, 24), chromeMat);
+          tip.position.set(side * 0.06, -2.35, 0.08);
+          bud.add(tip);
+
+          if (isPro) {
+            // Silicone ear tip angled inward
+            const earTip = new THREE.Mesh(
+              new THREE.SphereGeometry(0.62, 28, 20),
+              new THREE.MeshPhysicalMaterial({
+                color: "#FFFFFF",
+                roughness: 0.42,
+                metalness: 0.0,
+                transmission: 0.15,
+              })
+            );
+            earTip.scale.set(0.82, 0.72, 1.05);
+            earTip.position.set(-side * 0.68, -0.05, 0.22);
+            earTip.rotation.z = side * 0.45;
+            bud.add(earTip);
+          }
+          return bud;
+        };
+
+        const leftBud = buildBud(-1);
+        leftBud.position.set(-W * 0.24, 1.35, 0);
+        root.add(leftBud);
+
+        const rightBud = buildBud(1);
+        rightBud.position.set(W * 0.24, 1.35, 0);
+        root.add(rightBud);
+
+        // Inner cradle lip
+        const cradle = new THREE.Mesh(
+          createExtrudedSlab(W - 0.5, 0.24, D - 0.5, 0.78, 0.05, 16),
+          innerRecessMat
+        );
+        cradle.position.y = bodyH / 2 - H * 0.17;
+        root.add(cradle);
+
+        const setOpen = (t) => {
+          const eased = 1 - Math.pow(1 - t, 3);
+          lidPivot.rotation.x = -(12 + eased * 74) * (Math.PI / 180);
+          leftBud.position.y = 0.85 + eased * 0.82;
+          rightBud.position.y = 0.85 + eased * 0.82;
+        };
+        setOpen(1);
+
+        return { root, setProgress: setOpen };
+      }
+
+      // ---------- 7. MagSafe Charger 25W Builder ----------
+      function buildMagSafeModel() {
+        const style = getFinishStyle("silver");
+        const root = new THREE.Group();
+
+        const alumMat = new THREE.MeshPhysicalMaterial({
+          color: "#D6DAE0",
+          metalness: 0.92,
+          roughness: 0.2,
+          clearcoat: 0.25,
+          envMapIntensity: 1.8,
+        });
+        const padMat = new THREE.MeshPhysicalMaterial({
+          color: "#F3F5F8",
+          roughness: 0.36,
+          metalness: 0.02,
+          clearcoat: 0.2,
+        });
+        const braidMat = new THREE.MeshStandardMaterial({
+          color: "#ECEFF3",
+          roughness: 0.72,
+          metalness: 0.05,
+          bumpMap: WOVEN_BUMP,
+          bumpScale: 0.018,
+        });
+
+        // Aluminum puck (55.5 mm dia x 5.3 mm -> 5.55 x 0.53)
+        const puck = new THREE.Mesh(new THREE.CylinderGeometry(2.78, 2.72, 0.52, 72), alumMat);
+        puck.rotation.x = Math.PI / 2;
+        root.add(puck);
+
+        // Chamfered aluminum outer rim
+        const rim = new THREE.Mesh(new THREE.TorusGeometry(2.68, 0.14, 24, 72), alumMat);
+        rim.position.z = 0.2;
+        root.add(rim);
+
+        // Soft white charging pad face
+        const pad = new THREE.Mesh(new THREE.CylinderGeometry(2.58, 2.58, 0.12, 72), padMat);
+        pad.rotation.x = Math.PI / 2;
+        pad.position.z = 0.24;
+        root.add(pad);
+
+        // Subtle magnetic alignment ring groove
+        const magRing = new THREE.Mesh(
+          new THREE.TorusGeometry(1.75, 0.035, 12, 64),
+          new THREE.MeshStandardMaterial({ color: "#DDE1E8", roughness: 0.4 })
+        );
+        magRing.position.z = 0.305;
+        root.add(magRing);
+
+        // Braided cable curve emerging smoothly from bottom of puck
+        const cablePts = [
+          new THREE.Vector3(0, -2.72, 0),
+          new THREE.Vector3(0, -4.3, 0),
+          new THREE.Vector3(1.1, -5.5, -0.2),
+          new THREE.Vector3(3.4, -5.2, -0.35),
+          new THREE.Vector3(4.5, -3.1, -0.25),
+          new THREE.Vector3(4.2, -0.5, -0.1),
+        ];
+        const cableCurve = new THREE.CatmullRomCurve3(cablePts);
+        const cable = new THREE.Mesh(new THREE.TubeGeometry(cableCurve, 64, 0.16, 16, false), braidMat);
+        root.add(cable);
+
+        // Strain relief & USB-C housing
+        const strain = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.2, 0.72, 24), padMat);
+        strain.position.set(0, -3.05, 0);
+        root.add(strain);
+
+        const usbcBody = new THREE.Mesh(createExtrudedSlab(0.54, 1.08, 0.32, 0.14, 0.04, 12), padMat);
+        usbcBody.position.set(4.15, -0.1, -0.1);
+        usbcBody.rotation.z = 0.12;
+        root.add(usbcBody);
+
+        const usbcTip = new THREE.Mesh(createExtrudedSlab(0.38, 0.45, 0.16, 0.07, 0.02, 10), alumMat);
+        usbcTip.position.set(4.08, 0.62, -0.1);
+        usbcTip.rotation.z = 0.12;
+        root.add(usbcTip);
+
+        return { root, setProgress: () => {} };
+      }
+
+      // ---------- 8. TechWoven MagSafe Case Builder ----------
+      function buildTechWovenCaseModel(finishId) {
+        const style = getFinishStyle(finishId);
+        const W = 7.5;
+        const H = 15.32;
+        const D = 1.14;
+        const R = 1.24;
+        const root = new THREE.Group();
+
+        const wovenMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          roughness: 0.62,
+          metalness: 0.12,
+          clearcoat: 0.08,
+          bumpMap: WOVEN_BUMP,
+          bumpScale: 0.024,
+          envMapIntensity: 1.15,
+        });
+        const rimMat = new THREE.MeshPhysicalMaterial({
+          color: style.metal,
+          roughness: 0.35,
+          metalness: 0.45,
+          envMapIntensity: 1.4,
+        });
+
+        root.add(new THREE.Mesh(createExtrudedSlab(W, H, D, R, 0.18, 24), wovenMat));
+
+        // Camera plateau protective cutout lip
+        const lipW = W - 0.56;
+        const lipH = 4.42;
+        const lipY = H / 2 - lipH / 2 - 0.38;
+        const lipOuter = new THREE.Mesh(createExtrudedSlab(lipW, lipH, 0.36, 0.94, 0.08, 24), rimMat);
+        lipOuter.position.set(0, lipY, D / 2 + 0.08);
+        root.add(lipOuter);
+
+        const lipHole = new THREE.Mesh(
+          createExtrudedSlab(lipW - 0.38, lipH - 0.38, 0.38, 0.78, 0.04, 24),
+          new THREE.MeshStandardMaterial({ color: "#12090C", roughness: 0.8 })
+        );
+        lipHole.position.set(0, lipY, D / 2 + 0.11);
+        root.add(lipHole);
+
+        // Subtle MagSafe ring emboss
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(2.1, 0.11, 14, 64),
+          new THREE.MeshPhysicalMaterial({ color: style.glass, roughness: 0.52, metalness: 0.18 })
+        );
+        ring.position.set(0, -1.2, D / 2 + 0.02);
+        root.add(ring);
+
+        // Sapphire Camera Control button
+        const ccBtn = new THREE.Mesh(
+          createExtrudedSlab(0.16, 1.6, 0.28, 0.08, 0.02, 12),
+          new THREE.MeshPhysicalMaterial({ color: "#15171C", roughness: 0.06, clearcoat: 1.0 })
+        );
+        ccBtn.position.set(-W / 2 - 0.02, -2.5, 0);
+        root.add(ccBtn);
+
+        return { root, setProgress: () => {} };
+      }
+
+      // ---------- 9. Apple Pencil Pro Builder ----------
+      function buildPencilProModel() {
+        const root = new THREE.Group();
+        const matteWhite = new THREE.MeshPhysicalMaterial({
+          color: "#F3F5F8",
+          roughness: 0.32,
+          metalness: 0.02,
+          clearcoat: 0.25,
+          clearcoatRoughness: 0.3,
+          envMapIntensity: 1.4,
+        });
+        const tipMat = new THREE.MeshPhysicalMaterial({
+          color: "#E8ECF1",
+          roughness: 0.24,
+          metalness: 0.04,
+        });
+
+        // Main barrel (16.6 units long, 0.445 radius)
+        const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.44, 14.2, 48), matteWhite);
+        barrel.position.y = 0.8;
+        root.add(barrel);
+
+        // Flat magnetic side edge subtle chamfer highlight
+        const flatStrip = new THREE.Mesh(
+          new THREE.BoxGeometry(0.32, 13.6, 0.06),
+          new THREE.MeshPhysicalMaterial({ color: "#EAEEF3", roughness: 0.22, clearcoat: 0.4 })
+        );
+        flatStrip.position.set(0, 0.8, 0.42);
+        root.add(flatStrip);
+
+        // Rounded top cap
+        const cap = new THREE.Mesh(new THREE.SphereGeometry(0.44, 32, 24), matteWhite);
+        cap.position.y = 7.9;
+        root.add(cap);
+
+        // Tapered cone + precision nib
+        const cone = new THREE.Mesh(new THREE.CylinderGeometry(0.44, 0.14, 1.55, 40), matteWhite);
+        cone.position.y = -7.08;
+        root.add(cone);
+
+        const nib = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.05, 0.65, 32), tipMat);
+        nib.position.y = -8.15;
+        root.add(nib);
+
+        const nibTip = new THREE.Mesh(new THREE.SphereGeometry(0.05, 16, 16), tipMat);
+        nibTip.position.y = -8.48;
+        root.add(nibTip);
+
+        return {
+          root,
+          setProgress: (t) => {
+            // Barrel roll demonstration
+            root.rotation.y = t * Math.PI * 1.35;
+          },
+        };
+      }
+
+      // ---------- Factory ----------
+      function buildProduct(slug, finishId) {
+        switch (slug) {
+          case "iphone-18-pro":
+            return buildIPhoneProModel(finishId, false);
+          case "iphone-18-pro-max":
+            return buildIPhoneProModel(finishId, true);
+          case "iphone-17":
+            return buildIPhone17Model(finishId);
+          case "macbook-pro-14-m5":
+            return buildMacBookModel(finishId, false);
+          case "macbook-air-13-m5":
+            return buildMacBookModel(finishId, true);
+          case "ipad-pro-13-m5":
+            return buildIPadModel(finishId, false);
+          case "ipad-air-11-m4":
+            return buildIPadModel(finishId, true);
+          case "apple-watch-series-12":
+            return buildWatchModel(finishId, false);
+          case "apple-watch-ultra-4":
+            return buildWatchModel(finishId, true);
+          case "airpods-pro-3":
+            return buildAirPodsModel(true);
+          case "airpods-5":
+            return buildAirPodsModel(false);
+          case "magsafe-charger-25w":
+            return buildMagSafeModel();
+          case "iphone-18-pro-techwoven-case":
+            return buildTechWovenCaseModel(finishId);
+          case "apple-pencil-pro":
+            return buildPencilProModel();
+          default:
+            return buildIPhoneProModel(finishId, false);
+        }
+      }
+
+      // ---------- Shot / Camera Choreography Presets ----------
+      function getShotPose(slug, shot, t = 1) {
+        // Returns { camPos, target, modelRot, modelPos, fov }
+        // Every product's reveal video goes smoothly from t=0 (First Frame macro) to t=1 (Last Frame 3/4 studio)
+        const lerp = (a, b, k) => a + (b - a) * k;
+        const lerp3 = (a, b, k) => [lerp(a[0], b[0], k), lerp(a[1], b[1], k), lerp(a[2], b[2], k)];
+        const ease = (x) =>
+          x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+
+        if (slug === "iphone-18-pro" || slug === "iphone-18-pro-max" || slug === "iphone-17") {
+          const scaleAdj = slug === "iphone-18-pro-max" ? 1.07 : 1.0;
+          if (shot === "hero-desktop") {
+            // Exact 1586x992 perspective match: elevated left-front camera + yaw (+0.48) + mild CCW roll (+0.18)
+            // places top-left corner at ~30%W, ~24%H, top edge receding down-right, left rail sloping down-right,
+            // and 3 black lenses razor-sharp in the central zone with centered Apple mark visible near lower frame.
+            return {
+              fov: 28,
+              camPos: [-4.2 * scaleAdj, 6.2 * scaleAdj, 21.8 * scaleAdj],
+              target: [0.3, 0.9, 0],
+              modelPos: [1.55 * scaleAdj, -2.85 * scaleAdj, 0],
+              modelRot: [-0.08, 0.48, 0.16],
+            };
+          }
+          if (shot === "hero-mobile") {
+            return {
+              fov: 30,
+              camPos: [0, 0.4, 24.5 * scaleAdj],
+              target: [0, 0.4, 0],
+              modelPos: [0.35, -2.2, 0],
+              modelRot: [-0.14, 0.36, 0.24],
+            };
+          }
+          if (shot === "macro") {
+            return {
+              fov: 24,
+              camPos: [-1.2, 4.6 * scaleAdj, 12.2 * scaleAdj],
+              target: [-0.4, 4.3 * scaleAdj, 0.4],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.12, 0.32, 0.22],
+            };
+          }
+          if (shot === "profile") {
+            return {
+              fov: 26,
+              camPos: [-22.5 * scaleAdj, 0.5, 22.0 * scaleAdj],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.05, 0.45, 0.04],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 26,
+              camPos: [4.5 * scaleAdj, 0.4, -36.5 * scaleAdj],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [0.04, -0.10, 0],
+            };
+          }
+          // Reveal First-to-Last Frame & Studio 3/4 (studio == reveal at t=1 pixel-for-pixel!)
+          const first = {
+            fov: 24,
+            camPos: [-1.0 * scaleAdj, 4.8 * scaleAdj, 12.0 * scaleAdj],
+            target: [-0.45, 4.3 * scaleAdj, 0.45],
+            modelPos: [0.4, -0.3, 0],
+            modelRot: [-0.14, 0.42, 0.32],
+          };
+          const last = {
+            fov: 26,
+            camPos: [0, 0.3, 37.5 * scaleAdj],
+            target: [0, 0, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.08, 0.38, 0.04],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        if (slug === "macbook-pro-14-m5" || slug === "macbook-air-13-m5") {
+          if (shot === "hero-desktop") {
+            return {
+              fov: 28,
+              camPos: [4.2, 4.8, 22.5],
+              target: [0.4, 2.2, 0],
+              modelPos: [1.1, -1.7, 0],
+              modelRot: [0.08, -0.48, -0.04],
+            };
+          }
+          if (shot === "hero-mobile") {
+            return {
+              fov: 32,
+              camPos: [2.5, 4.5, 25.0],
+              target: [0, 1.8, 0],
+              modelPos: [0.2, -1.2, 0],
+              modelRot: [0.08, -0.42, 0],
+            };
+          }
+          if (shot === "macro") {
+            return {
+              fov: 24,
+              camPos: [-5.5, 1.5, 11.5],
+              target: [-2.2, 0.8, 2.2],
+              modelPos: [0, -1.2, 0],
+              modelRot: [0.04, -0.58, 0],
+            };
+          }
+          if (shot === "profile") {
+            return {
+              fov: 26,
+              camPos: [-23.0, 2.5, 8.0],
+              target: [0, 2.0, 0],
+              modelPos: [0, -1.8, 0],
+              modelRot: [0, 0.1, 0],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 28,
+              camPos: [0, 4.6, 25.5],
+              target: [0, 2.5, 0],
+              modelPos: [0, -2.0, 0],
+              modelRot: [0, 0, 0],
+            };
+          }
+          const first = {
+            fov: 24,
+            camPos: [-3.8, 1.25, 12.0],
+            target: [-1.2, 0.55, 2.2],
+            modelPos: [0, -1.2, 0],
+            modelRot: [0.04, -0.55, 0],
+          };
+          const last = {
+            fov: 28,
+            camPos: [4.8, 5.2, 24.5],
+            target: [0, 2.4, 0],
+            modelPos: [0, -1.6, 0],
+            modelRot: [0.05, -0.42, 0],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        if (slug === "ipad-pro-13-m5" || slug === "ipad-air-11-m4") {
+          if (shot === "hero-desktop") {
+            return {
+              fov: 28,
+              camPos: [1.5, 0.8, 25.5],
+              target: [0, 0.8, 0],
+              modelPos: [1.0, -2.4, 0],
+              modelRot: [-0.14, 0.52, -0.18],
+            };
+          }
+          if (shot === "hero-mobile") {
+            return {
+              fov: 32,
+              camPos: [0.5, 0.5, 26.5],
+              target: [0, 0.5, 0],
+              modelPos: [0, -1.4, 0],
+              modelRot: [-0.12, 0.44, -0.14],
+            };
+          }
+          if (shot === "macro" || shot === "profile") {
+            return {
+              fov: 24,
+              camPos: [0, 0, 19.5],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.05, 1.44, -0.12],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 28,
+              camPos: [0, 0, 27.5],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [0, -0.15, 0],
+            };
+          }
+          // Turn from razor-thin 5.1 mm profile to broad flat plane
+          const first = {
+            fov: 25,
+            camPos: [0, 0.4, 21.0],
+            target: [0, 0.2, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.06, 1.46, -0.15],
+          };
+          const last = {
+            fov: 26,
+            camPos: [0, 0.2, 36.5],
+            target: [0, 0, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.08, 0.34, -0.05],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        if (slug === "apple-watch-series-12" || slug === "apple-watch-ultra-4") {
+          if (shot === "hero-desktop") {
+            return {
+              fov: 28,
+              camPos: [1.5, 0.5, 15.8],
+              target: [0, 0.2, 0],
+              modelPos: [0.65, -0.85, 0],
+              modelRot: [-0.18, -0.52, -0.16],
+            };
+          }
+          if (shot === "hero-mobile") {
+            return {
+              fov: 30,
+              camPos: [0.8, 0.4, 17.5],
+              target: [0, 0, 0],
+              modelPos: [0, -0.4, 0],
+              modelRot: [-0.16, -0.46, -0.12],
+            };
+          }
+          if (shot === "macro") {
+            return {
+              fov: 24,
+              camPos: [4.2, 1.2, 7.6],
+              target: [1.6, 0.8, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.12, -0.45, -0.12],
+            };
+          }
+          if (shot === "profile") {
+            return {
+              fov: 26,
+              camPos: [13.5, 0.4, 7.5],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.08, -0.1, 0],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 28,
+              camPos: [0, 0, 17.5],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [0, 0, 0],
+            };
+          }
+          // Orbit Digital Crown along band curve
+          const first = {
+            fov: 24,
+            camPos: [5.2, 1.1, 7.2],
+            target: [1.7, 0.85, 0.0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.16, -0.25, -0.12],
+          };
+          const last = {
+            fov: 28,
+            camPos: [1.8, 0.6, 17.5],
+            target: [0, 0, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.15, -0.48, -0.08],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        if (slug === "airpods-pro-3" || slug === "airpods-5") {
+          if (shot === "hero-desktop") {
+            return {
+              fov: 28,
+              camPos: [1.2, 1.2, 14.5],
+              target: [0, 0.5, 0],
+              modelPos: [0.4, -0.65, 0],
+              modelRot: [0.14, -0.34, -0.08],
+            };
+          }
+          if (shot === "hero-mobile") {
+            return {
+              fov: 32,
+              camPos: [0.5, 1.0, 16.5],
+              target: [0, 0.4, 0],
+              modelPos: [0, -0.3, 0],
+              modelRot: [0.14, -0.28, -0.05],
+            };
+          }
+          if (shot === "macro") {
+            return {
+              fov: 24,
+              camPos: [0.8, 2.2, 8.2],
+              target: [0, 1.4, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [0.15, -0.22, 0],
+            };
+          }
+          if (shot === "profile") {
+            return {
+              fov: 26,
+              camPos: [-12.5, 1.2, 7.5],
+              target: [0, 0.4, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [0.05, 0.25, 0],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 28,
+              camPos: [0, 0.8, 15.5],
+              target: [0, 0.4, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [0.08, 0, 0],
+            };
+          }
+          const first = {
+            fov: 24,
+            camPos: [-1.4, 2.0, 8.2],
+            target: [0, 1.25, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [0.18, -0.45, 0],
+          };
+          const last = {
+            fov: 28,
+            camPos: [1.4, 1.4, 15.2],
+            target: [0, 0.5, 0],
+            modelPos: [0, -0.2, 0],
+            modelRot: [0.14, -0.32, -0.04],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        if (slug === "magsafe-charger-25w") {
+          if (shot === "hero-desktop") {
+            return {
+              fov: 28,
+              camPos: [1.2, 0.6, 15.5],
+              target: [0.4, -1.0, 0],
+              modelPos: [0.4, 0.6, 0],
+              modelRot: [-0.22, -0.38, -0.14],
+            };
+          }
+          if (shot === "hero-mobile") {
+            return {
+              fov: 32,
+              camPos: [0.6, 0.4, 17.5],
+              target: [0.3, -1.0, 0],
+              modelPos: [0, 0.8, 0],
+              modelRot: [-0.2, -0.32, -0.1],
+            };
+          }
+          if (shot === "macro") {
+            return {
+              fov: 24,
+              camPos: [-1.8, -1.5, 8.5],
+              target: [0, -1.0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.25, -0.42, 0],
+            };
+          }
+          if (shot === "profile") {
+            return {
+              fov: 26,
+              camPos: [-14.0, -0.5, 6.0],
+              target: [0, -1.2, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.1, 0.2, 0],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 28,
+              camPos: [0, -1.0, 17.5],
+              target: [0.6, -1.5, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.08, 0, 0],
+            };
+          }
+          const first = {
+            fov: 24,
+            camPos: [-1.6, -0.8, 8.8],
+            target: [0, -0.4, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.35, -0.55, -0.18],
+          };
+          const last = {
+            fov: 28,
+            camPos: [1.2, -0.5, 16.5],
+            target: [0.8, -1.6, 0],
+            modelPos: [0, 0.5, 0],
+            modelRot: [-0.18, -0.34, -0.06],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        if (slug === "iphone-18-pro-techwoven-case") {
+          if (shot === "macro") {
+            return {
+              fov: 24,
+              camPos: [-1.2, 4.2, 11.8],
+              target: [-0.3, 3.8, 0.5],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.15, 0.36, -0.16],
+            };
+          }
+          if (shot === "profile") {
+            return {
+              fov: 28,
+              camPos: [-16.0, 0.4, 15.0],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.06, 0.5, 0],
+            };
+          }
+          if (shot === "front") {
+            return {
+              fov: 28,
+              camPos: [2.5, 0.4, 25.0],
+              target: [0, 0, 0],
+              modelPos: [0, 0, 0],
+              modelRot: [-0.08, -0.25, 0],
+            };
+          }
+          const first = {
+            fov: 24,
+            camPos: [-1.4, 4.3, 11.2],
+            target: [-0.2, 3.7, 0.4],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.18, 0.45, -0.22],
+          };
+          const last = {
+            fov: 28,
+            camPos: [0, 0.3, 26.5],
+            target: [0, 0, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [-0.12, 0.4, -0.06],
+          };
+          const k = shot === "studio" ? 1 : ease(t);
+          return {
+            fov: lerp(first.fov, last.fov, k),
+            camPos: lerp3(first.camPos, last.camPos, k),
+            target: lerp3(first.target, last.target, k),
+            modelPos: lerp3(first.modelPos, last.modelPos, k),
+            modelRot: lerp3(first.modelRot, last.modelRot, k),
+          };
+        }
+
+        // Apple Pencil Pro
+        if (shot === "macro") {
+          return {
+            fov: 24,
+            camPos: [0, -6.5, 7.2],
+            target: [0, -7.2, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [0.1, 0, -0.58],
+          };
+        }
+        if (shot === "profile") {
+          return {
+            fov: 26,
+            camPos: [0, 0, 21.0],
+            target: [0, 0, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [0, 0, -Math.PI / 2 + 0.1],
+          };
+        }
+        if (shot === "front") {
+          return {
+            fov: 26,
+            camPos: [0, 0, 22.0],
+            target: [0, 0, 0],
+            modelPos: [0, 0, 0],
+            modelRot: [0.15, 0.25, -0.68],
+          };
+        }
+        const firstP = {
+          fov: 24,
+          camPos: [0.8, -5.8, 7.5],
+          target: [0, -6.8, 0],
+          modelPos: [0, 0, 0],
+          modelRot: [0.12, 0, -0.45],
+        };
+        const lastP = {
+          fov: 28,
+          camPos: [0, 0, 22.5],
+          target: [0, 0, 0],
+          modelPos: [0, 0, 0],
+          modelRot: [0.12, 0, -0.78],
+        };
+        const kP = shot === "studio" ? 1 : ease(t);
+        return {
+          fov: lerp(firstP.fov, lastP.fov, kP),
+          camPos: lerp3(firstP.camPos, lastP.camPos, kP),
+          target: lerp3(firstP.target, lastP.target, kP),
+          modelPos: lerp3(firstP.modelPos, lastP.modelPos, kP),
+          modelRot: lerp3(firstP.modelRot, lastP.modelRot, kP),
+        };
+      }
+
+      // ---------- Renderer Engine ----------
+      let renderer = null;
+      let currentWidth = 0;
+      let currentHeight = 0;
+
+      function ensureRenderer(width, height) {
+        if (!renderer) {
+          renderer = new THREE.WebGLRenderer({
+            antialias: true,
+            alpha: true,
+            preserveDrawingBuffer: true,
+            powerPreference: "high-performance",
+          });
+          renderer.toneMapping = THREE.ACESFilmicToneMapping;
+          renderer.toneMappingExposure = 1.12;
+          renderer.outputColorSpace = THREE.SRGBColorSpace;
+          document.body.appendChild(renderer.domElement);
+        }
+        if (currentWidth !== width || currentHeight !== height) {
+          renderer.setPixelRatio(1);
+          renderer.setSize(width, height, false);
+          currentWidth = width;
+          currentHeight = height;
+        }
+        return renderer;
+      }
+
+      // Build background cyclorama canvas for opaque shots (video frames, posters, gallery cards)
+      function drawCycloramaCanvas(width, height, style) {
+        const bgCanvas = document.createElement("canvas");
+        bgCanvas.width = width;
+        bgCanvas.height = height;
+        const ctx = bgCanvas.getContext("2d");
+
+        // Rich studio radial cyclorama matching reference depth & vignette
+        const cx = width * 0.52;
+        const cy = height * 0.44;
+        const r = Math.max(width, height) * 0.72;
+        const grad = ctx.createRadialGradient(cx, cy, r * 0.04, cx, cy, r);
+        grad.addColorStop(0, style.bgGlow);
+        grad.addColorStop(0.48, style.bgMid);
+        grad.addColorStop(1, style.bgDeep);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
+
+        // Soft studio key specular sweep
+        const keyGrad = ctx.createRadialGradient(
+          width * 0.36,
+          height * 0.28,
+          10,
+          width * 0.36,
+          height * 0.28,
+          width * 0.5
+        );
+        keyGrad.addColorStop(0, "rgba(255,255,255,0.12)");
+        keyGrad.addColorStop(1, "rgba(255,255,255,0)");
+        ctx.fillStyle = keyGrad;
+        ctx.fillRect(0, 0, width, height);
+
+        return bgCanvas;
+      }
+
+      let activeSceneState = null;
+
+      window.__prepareScene = ({ slug, finishId, width, height, transparent }) => {
+        const r = ensureRenderer(width, height);
+        const style = getFinishStyle(finishId);
+        const scene = new THREE.Scene();
+
+        const envTex = createStudioEnvironment(r, style);
+        scene.environment = envTex;
+
+        const keyLight = new THREE.DirectionalLight(style.keyLight, 2.2);
+        keyLight.position.set(-8, 12, 14);
+        scene.add(keyLight);
+
+        const rimLight = new THREE.DirectionalLight(style.rimLight, 2.8);
+        rimLight.position.set(-14, 4, 6);
+        scene.add(rimLight);
+
+        const fillLight = new THREE.DirectionalLight(style.fillLight, 1.3);
+        fillLight.position.set(12, -3, 10);
+        scene.add(fillLight);
+
+        const ambient = new THREE.AmbientLight(style.envBase, 0.9);
+        scene.add(ambient);
+
+        const built = buildProduct(slug, finishId);
+        scene.add(built.root);
+
+        const camera = new THREE.PerspectiveCamera(28, width / height, 0.1, 200);
+        const bgCanvas = transparent ? null : drawCycloramaCanvas(width, height, style);
+
+        // Composite canvas if opaque
+        const compCanvas = document.createElement("canvas");
+        compCanvas.width = width;
+        compCanvas.height = height;
+
+        activeSceneState = {
+          slug,
+          finishId,
+          width,
+          height,
+          transparent,
+          style,
+          scene,
+          camera,
+          built,
+          bgCanvas,
+          compCanvas,
+          envTex,
+        };
+        return true;
+      };
+
+      window.__renderFrame = ({ shot, t = 1 }) => {
+        const st = activeSceneState;
+        const pose = getShotPose(st.slug, shot, t);
+
+        if (shot === "reveal") {
+          st.built.setProgress(t);
+        } else if (shot === "studio" || shot === "hero-desktop" || shot === "hero-mobile") {
+          st.built.setProgress(1);
+        } else if (shot === "macro") {
+          st.built.setProgress(0.25);
+        } else {
+          st.built.setProgress(0.85);
+        }
+
+        st.built.root.position.set(...pose.modelPos);
+        st.built.root.rotation.set(...pose.modelRot);
+
+        st.camera.fov = pose.fov;
+        st.camera.updateProjectionMatrix();
+        st.camera.position.set(...pose.camPos);
+        st.camera.lookAt(...pose.target);
+
+        renderer.setClearColor(0x000000, 0);
+        renderer.clear();
+        renderer.render(st.scene, st.camera);
+
+        if (st.transparent) {
+          return renderer.domElement.toDataURL("image/png");
+        }
+
+        const ctx = st.compCanvas.getContext("2d");
+        ctx.clearRect(0, 0, st.width, st.height);
+        ctx.drawImage(st.bgCanvas, 0, 0);
+
+        // Subtle soft studio floor shadow beneath product on opaque renders (no hard rect seam)
+        const sh = ctx.createRadialGradient(
+          st.width * 0.5,
+          st.height * 0.90,
+          10,
+          st.width * 0.5,
+          st.height * 0.90,
+          st.width * 0.36
+        );
+        sh.addColorStop(0, "rgba(0,0,0,0.28)");
+        sh.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = sh;
+        ctx.fillRect(0, 0, st.width, st.height);
+
+        ctx.drawImage(renderer.domElement, 0, 0);
+        return st.compCanvas.toDataURL("image/png");
+      };
+
+      window.__studioReady = true;
+    </script>
+  </body>
+</html>

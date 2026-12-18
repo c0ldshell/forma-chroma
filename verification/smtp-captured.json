@@ -1,0 +1,26 @@
+{
+  "capturedCount": 3,
+  "emails": [
+    {
+      "from": "no-reply@forma-store.example",
+      "to": [
+        "buyer-test@forma-store.example"
+      ],
+      "rawPreview": "From: forma <no-reply@forma-store.example>\r\nTo: buyer-test@forma-store.example\r\nReply-To: hello@forma-store.example\r\nSubject: =?UTF-8?B?W9CU0LXQvNC+0LfQsNC60LDQt10g0J/QvtC00YI=?=\r\n =?UTF-8?B?0LLQtdGA0LbQtNC10L3QuNC1INC30LDQutCw0Lc=?=\r\n =?UTF-8?B?0LAgRk0tMjYtQ0ZFMzVDIOKAlCBmb3JtYQ==?=\r\nMessage-ID: <fcd9cc1e-2ba3-ef67-c863-b4092d836b9d@forma-store.example>\r\nDate: Fri, 18 Dec 2026 16:30:46 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative;\r\n boundary=\"--_NmP-003e7a54713e405f-Part_1\"\r\n\r\n----_NmP-003e7a54713e405f-Part_1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n0JTQldCc0J7QndCh0KLQoNCQ0KbQmNCe0J3QndCr0Jkg0JfQkNCa0JDQlyDigJQg0YLQtdGB0YLQ\r\nvtCy0L7QtS"
+    },
+    {
+      "from": "no-reply@forma-store.example",
+      "to": [
+        "maria-test@forma-store.example"
+      ],
+      "rawPreview": "From: forma <no-reply@forma-store.example>\r\nTo: maria-test@forma-store.example\r\nReply-To: hello@forma-store.example\r\nSubject: =?UTF-8?B?W9CU0LXQvNC+0LfQsNC60LDQt10g0J/QvtC00YI=?=\r\n =?UTF-8?B?0LLQtdGA0LbQtNC10L3QuNC1INC30LDQutCw0Lc=?=\r\n =?UTF-8?B?0LAgRk0tMjYtREJGNjI2IOKAlCBmb3JtYQ==?=\r\nMessage-ID: <163de02e-8b5b-8a7a-a179-bddec735a7cf@forma-store.example>\r\nDate: Fri, 18 Dec 2026 16:31:01 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative;\r\n boundary=\"--_NmP-6eb90cd2ff609e4b-Part_1\"\r\n\r\n----_NmP-6eb90cd2ff609e4b-Part_1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n0JTQldCc0J7QndCh0KLQoNCQ0KbQmNCe0J3QndCr0Jkg0JfQkNCa0JDQlyDigJQg0YLQtdGB0YLQ\r\nvtCy0L7QtS"
+    },
+    {
+      "from": "no-reply@forma-store.example",
+      "to": [
+        "hello@forma-store.example"
+      ],
+      "rawPreview": "From: forma <no-reply@forma-store.example>\r\nTo: hello@forma-store.example\r\nReply-To: visitor-stage6@forma-store.example\r\nSubject: =?UTF-8?B?0JfQsNC/0LjRgdC60LAg0LIgZm9ybWEg4oCUINCy?=\r\n =?UTF-8?B?0L7Qv9GA0L7RgSDQviBpUGhvbmUgMTggUHJv?=\r\nMessage-ID: <f2fd0ceb-89ac-5405-d10e-6ba3e6399f6a@forma-store.example>\r\nDate: Fri, 18 Dec 2026 16:31:02 +0000\r\nMIME-Version: 1.0\r\nContent-Type: multipart/alternative;\r\n boundary=\"--_NmP-6262a55f50c56123-Part_1\"\r\n\r\n----_NmP-6262a55f50c56123-Part_1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n0J3QvtCy0L7QtSDRgdC+0L7QsdGJ0LXQvdC40LUg0LjQtyDRhNC+0YDQvNGLIMKr0JfQsNC/0LjR\r\ngdC60LAg0LIg0LzQsNCz0LDQt9C40L3CuyAoZm9ybWEpLgoK0J7RgtC/0YDQs"
+    }
+  ]
+}
